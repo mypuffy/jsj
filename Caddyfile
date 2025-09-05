@@ -1,0 +1,219 @@
+# Xine Music Website - Caddy Configuration
+# Main domain configuration
+xine-music.de {
+    # Handle API requests - reverse proxy to backend
+    handle /api/* {
+        reverse_proxy localhost:3001 {
+            # Health check for backend
+            health_uri /api/health
+            health_interval 30s
+            health_timeout 5s
+            
+            # Load balancing (if multiple backend instances)
+            lb_policy round_robin
+            
+            # Headers for backend
+            header_up Host {upstream_hostport}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+    
+    # Handle admin panel (if needed)
+    handle /admin/* {
+        reverse_proxy localhost:3002 {
+            header_up Host {upstream_hostport}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+    
+    # Handle static website files
+    handle {
+        # Serve static files from the dist directory
+        root * dist
+        
+        # Enable file server
+        file_server
+        
+        # Handle SPA routing - redirect all non-file requests to index.html
+        try_files {path} /index.html
+    }
+    
+    # Enable gzip compression
+    encode gzip
+    
+    # Security headers
+    header {
+        # Prevent clickjacking
+        X-Frame-Options DENY
+        
+        # Prevent MIME type sniffing
+        X-Content-Type-Options nosniff
+        
+        # Enable XSS protection
+        X-XSS-Protection "1; mode=block"
+        
+        # Referrer policy
+        Referrer-Policy strict-origin-when-cross-origin
+        
+        # Content Security Policy (adjust as needed)
+        Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' /api/*"
+        
+        # HSTS (HTTP Strict Transport Security)
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+    }
+    
+    # Cache static assets
+    @static {
+        file
+        path *.css *.js *.png *.jpg *.jpeg *.gif *.ico *.svg *.woff *.woff2 *.ttf *.eot *.webp *.avif
+    }
+    header @static {
+        Cache-Control "public, max-age=31536000, immutable"
+        Vary "Accept-Encoding"
+    }
+    
+    # Cache HTML files for shorter time
+    @html {
+        file
+        path *.html
+    }
+    header @html {
+        Cache-Control "public, max-age=3600, must-revalidate"
+        Vary "Accept-Encoding"
+    }
+    
+    # Cache API responses briefly
+    @api {
+        path /api/*
+    }
+    header @api {
+        Cache-Control "public, max-age=300"
+        Vary "Accept-Encoding, Authorization"
+    }
+    
+    # Log access
+    log {
+        output file /var/log/caddy/xine-music-access.log {
+            roll_size 100mb
+            roll_keep 5
+            roll_keep_for 720h
+        }
+        format json {
+            time_format "2006-01-02T15:04:05.000Z07:00"
+            message_key "message"
+            level_key "level"
+            time_key "timestamp"
+            caller_key "caller"
+            stacktrace_key "stacktrace"
+        }
+        level INFO
+    }
+    
+    # Error handling
+    handle_errors {
+        @404 {
+            expression {http.error.status_code} == 404
+        }
+        @5xx {
+            expression {http.error.status_code} >= 500
+        }
+        
+        # For 404 errors on non-API routes, serve the SPA
+        handle @404 {
+            expression !{path}.startsWith("/api/")
+            rewrite * /index.html
+            file_server
+        }
+        
+        # For API 404 errors, return JSON
+        handle @404 {
+            expression {path}.startsWith("/api/")
+            respond `{"error": "API endpoint not found", "status": 404}` 404 {
+                header Content-Type application/json
+            }
+        }
+        
+        # For 5xx errors, return JSON for API routes
+        handle @5xx {
+            expression {path}.startsWith("/api/")
+            respond `{"error": "Internal server error", "status": {http.error.status_code}}` {http.error.status_code} {
+                header Content-Type application/json
+            }
+        }
+    }
+    
+    # Rate limiting (optional)
+    rate_limit {
+        zone dynamic_api {
+            key {remote_host}
+            events 100
+            window 1m
+        }
+        zone static_content {
+            key {remote_host}
+            events 1000
+            window 1m
+        }
+    }
+}
+
+# Redirect www to non-www
+www.xine-music.de {
+    redir https://xine-music.de{uri} permanent
+}
+
+# Optional: Staging/development subdomain
+dev.xine-music.de {
+    # Same configuration as main domain but pointing to development backend
+    handle /api/* {
+        reverse_proxy localhost:3011 {
+            header_up Host {upstream_hostport}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+    
+    handle {
+        root * dist
+        file_server
+        try_files {path} /index.html
+    }
+    
+    encode gzip
+    
+    # Less strict CSP for development
+    header Content-Security-Policy "default-src 'self' 'unsafe-inline' 'unsafe-eval'; img-src 'self' data: https:; connect-src 'self' /api/* ws: wss:"
+    
+    log {
+        output file /var/log/caddy/xine-music-dev-access.log
+        level DEBUG
+    }
+}
+
+# Global options
+{
+    # Email for Let's Encrypt
+    email admin@xine-music.de
+    
+    # Enable automatic HTTPS
+    auto_https on
+    
+    # Global log level
+    log {
+        level INFO
+    }
+    
+    # Admin API (optional, for monitoring)
+    admin localhost:2019
+    
+    # Metrics endpoint (optional, for monitoring)
+    servers {
+        metrics
+    }
+}
+}
